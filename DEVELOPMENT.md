@@ -1,6 +1,6 @@
 # 构建和验证超星学习通插件
 
-0.5.9 需要 [FduNav Desktop 的临时网页会话扩展](https://github.com/CPJiNan/FduNav-Desktop/pull/96)。宿主需提供 API 1 的 `browser-session` 权限、`browser.waitForReturn`、带 `sessionId` 的 `net.fetch` 和 `browser.open`。不支持该权限的宿主会拒绝安装。不要通过删除清单权限安装。
+0.5.9 需要 [FduNav Desktop 的临时网页会话扩展](https://github.com/CPJiNan/FduNav-Desktop/pull/99)。宿主需提供 API 1 的 `browser-session` 权限、`browser.waitForReturn`、带 `sessionId` 的 `net.fetch` 和 `browser.open`。不支持该权限的宿主会拒绝安装。不要通过删除清单权限安装。
 
 ## 构建
 
@@ -9,7 +9,7 @@
 ```sh
 git clone https://github.com/kgwdonkey/FduNav-Desktop.git FduNav-Desktop-Chaoxing
 cd FduNav-Desktop-Chaoxing
-git switch --detach 0e2df41a5968bdd6d6445d20ed707663a8a37036
+git switch --detach 00c831f042b11a343242f3aa917c1fe2dd24042f
 npm ci
 npx install-electron
 npm run build
@@ -22,13 +22,13 @@ npm test
 npm run package
 ```
 
-安装时选择 `package.zip`。仓库的源码压缩包用于开发。插件的 Vite 和 TypeScript 配置直接引用相邻宿主的 SDK。上面的命令使用上游 main 加会话补丁，适合验证独立宿主改动。
+安装时选择 `package.zip`。仓库的源码压缩包用于开发。插件的 Vite 和 TypeScript 配置直接引用相邻宿主的 SDK。上面的命令使用上游 main 加会话扩展和市场登记，适合验证独立宿主改动。
 
 正式发布包沿用开发时的 fork SDK。在全新克隆的宿主目录中，如需复现同一份包，使用下列命令替换上面的 `git switch`，再执行后续构建。两个 SDK 的接口集合不同，因而打包校验值不同。插件没有声明或使用本机助手。
 
 ```sh
 git switch --detach 5147b367898065b624d6a6c9e3f446c02fd7d974
-git cherry-pick --no-commit f83f2dd3f5475e7eb7d0cf7ec1a54b5a8071606f 0e2df41a5968bdd6d6445d20ed707663a8a37036
+git cherry-pick --no-commit 9261c79b7dc4f049a1602e05a049b53f728c6fbc
 ```
 
 v0.5.9 发布包 SHA-256 为 `c1b633f6e694d6429297fa290a4811b4320d3fa1e0b87dba2fe5999065533363`。
