@@ -20,6 +20,7 @@ const host = process.env.FDUNAV_HOST
 const root = process.env.FDUNAV_PLUGIN_ROOT
 const previousPackage = process.env.FDUNAV_TEST_PREVIOUS
 const permissionShot = process.env.FDUNAV_PERMISSION_SHOT === '1' && !previousPackage
+if (permissionShot) app.disableHardwareAcceleration()
 app.setPath('userData', profile)
 app.commandLine.appendSwitch('force-device-scale-factor', '1')
 registerPluginScheme()
@@ -165,7 +166,7 @@ async function exercise() {
             await waitFor(() => wc.executeJavaScript('!!document.querySelector(".app-rail button[title=学习通]")'), 'sidebar')
             const opened = await wc.executeJavaScript('window.plugins.openManager({tab:"local",host:true})')
             assert.equal(opened.ok, true)
-            const label = '使用临时登录会话打开或读取获准网页，登录返回后可在后台查询'
+            const label = '使用临时会话打开网页'
             await waitFor(() => wc.executeJavaScript(`document.querySelector('.plugins-grid .plugin-card.is-enabled')
                 ?.innerText.includes(${JSON.stringify(label)})`), 'browser-session permission')
             await delay(350)

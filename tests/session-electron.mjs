@@ -6,6 +6,7 @@ import {createServer} from 'node:https'
 import {setTimeout as delay} from 'node:timers/promises'
 import {gzipSync} from 'node:zlib'
 import {app, BrowserWindow, screen} from 'electron'
+import {browserPolicy, browserReadTarget} from '@host/network/browser-policy'
 import {createPluginAccess} from '@host/plugin-access'
 import {parsePluginManifest} from '@host/plugin-manifest'
 
@@ -42,8 +43,43 @@ async function shortTimer(duration, work, shortened = 150) {
     }
 }
 
+function verifyReadPolicy() {
+    const login = 'https://login.example.org'
+    const portal = 'https://portal.example.org'
+    const other = 'https://other.example.org'
+    const url = portal + '/list?page=1'
+    const {origins} = browserPolicy({url: login, allowedOrigins: [login, portal]}, [login, portal, other])
+    const read = options => browserReadTarget({url, ...options}, undefined, origins)
+    assert.equal(read({}).href, url)
+    assert.equal(read({method: 'GET', responseType: 'text', responseHeaders: ['Content-Type', 'Location']}).href, url)
+    for (const target of [other, portal + ':444', 'http://portal.example.org', 'https://user@portal.example.org',
+        'https://portal.example.org.invalid', 'blob:' + portal + '/id']) {
+        assert.throws(() => read({url: target}), /超出插件授权范围/)
+    }
+
+    const site = 'https://elearning.fudan.edu.cn'
+    const wildcard = 'https://*.fudan.edu.cn'
+    const explicit = browserPolicy({url: site, allowedOrigins: [site, wildcard]}, [wildcard])
+    assert.equal(browserReadTarget({url: site}, undefined, explicit.origins).origin, site)
+    for (const target of [wildcard, 'https://mail.fudan.edu.cn']) {
+        assert.throws(() => browserReadTarget({url: target}, undefined, explicit.origins), /超出插件授权范围/)
+    }
+    const identity = browserPolicy({url: site, allowedOrigins: [site], auth: 'fudan-uis'}, [site])
+    assert.throws(() => browserReadTarget({url: site}, 'fudan-uis', identity.origins), /宿主身份/)
+    for (const auth of ['fudan-uis', 'campus-forum']) {
+        assert.throws(() => read({auth}), /宿主身份/)
+    }
+    for (const options of [{method: 'POST'}, {method: 'HEAD'}, {body: ''}, {headers: {accept: 'text/html'}},
+        {responseType: 'json'}, {responseType: 'dataUrl'}, {responseHeaders: ['Set-Cookie']},
+        {responseHeaders: ['Access-Token']}, {responseHeaders: 'location'}]) {
+        assert.throws(() => read(options), /GET 文本查询|响应头未获准/)
+    }
+    console.log('PASS browser-session origin, wildcard, identity, GET and header policy')
+}
+
 async function exercise() {
     await app.whenReady()
+    verifyReadPolicy()
     const parent = new BrowserWindow({show: false})
     const secondParent = new BrowserWindow({show: false})
     let visits = 0
