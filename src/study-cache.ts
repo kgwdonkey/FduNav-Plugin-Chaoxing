@@ -1,9 +1,9 @@
-import type {PluginClient} from '@host/plugin-sdk'
+import type {SchoolClient} from './services.ts'
 import type {Course} from './model.ts'
 import type {SectionSnapshot} from './learning.ts'
 import {validLearning} from './cache.ts'
 
-type Storage = Pick<PluginClient['storage'], 'get' | 'set' | 'delete'>
+type Storage = SchoolClient['storage']
 
 interface StudyRecord {
     semester: string

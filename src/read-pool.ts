@@ -32,7 +32,7 @@ export function createReadPool(lifetime: AbortSignal, delay?: () => Promise<void
                 while (starts.length >= maxRequests) {
                     const remaining = 1000 - (performance.now() - starts[0])
                     if (remaining > 0) {
-                        await wait(Math.ceil(remaining))
+                        await wait(Math.ceil(remaining), signal)
                         signal.throwIfAborted()
                     } else starts.shift()
                 }

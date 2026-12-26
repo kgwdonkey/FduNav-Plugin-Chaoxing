@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-api2/
+package-api2.zip
 deliveries/
 package.zip
 *.tsbuildinfo

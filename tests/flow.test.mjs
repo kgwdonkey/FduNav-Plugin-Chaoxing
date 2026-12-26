@@ -542,16 +542,18 @@ test('部分课程跳转异常时不跟随未知地址，仍读取后续课程�
 })
 
 test('宿主拒绝跨域跳转后，仍可沿已授权的标准学生课程入口查询', async () => {
-    const seen = []
-    const snapshot = await read(async ({url}) => {
-        seen.push(url)
-        if (url === page.courseUrl) throw new Error('目标地址超出插件授权范围')
-        if (new URL(url).pathname === '/visit/stucoursemiddle') return html(page.course)
-        return response(url)
-    })
-    assert.equal(snapshot.items.length, 2)
-    assert.equal(seen.length, 6)
-    assert.equal(new URL(seen[3]).origin, 'https://mooc1.chaoxing.com')
+    for (const message of ['目标地址超出插件授权范围', '目标地址不在当前会话范围内']) {
+        const seen = []
+        const snapshot = await read(async ({url}) => {
+            seen.push(url)
+            if (url === page.courseUrl) throw new Error(message)
+            if (new URL(url).pathname === '/visit/stucoursemiddle') return html(page.course)
+            return response(url)
+        })
+        assert.equal(snapshot.items.length, 2)
+        assert.equal(seen.length, 6)
+        assert.equal(new URL(seen[3]).origin, 'https://mooc1.chaoxing.com')
+    }
 })
 
 test('单门课的 403 与 404 不影响其他课程，限流和登录失效则整批停止', async () => {
@@ -841,6 +843,54 @@ test('登录自动同步，处理标记可本地还原，失败保留缓存，�
     assert.equal(current().knowledgeCount, 0)
 })
 
+test('相同用户名重新登录或宿主状态暂不可读时，旧窗口失效，恢复后重新读取该账号的缓存', async () => {
+    const {app, trace, client, current} = inboxFixture()
+    const call = client.call
+    await app.restore()
+    await app.actions.login()
+    await app.actions.setUrgentDays(8)
+    assert.equal(current().connected, true)
+    client.call = async method => {
+        const result = await call(method)
+        result.data.lastLogin = '2026-12-26'
+        return result
+    }
+    await app.resume()
+    assert.equal(trace.at(-1), 'close')
+    assert.equal(current().connected, false)
+    assert.equal(current().messages.length, 0)
+    assert.equal(current().urgentDays, 8)
+    const renewed = client.call
+    client.call = async () => ({ok: false, error: '读取失败'})
+    await app.resume()
+    assert.equal(current().urgentDays, 3)
+    assert.match(current().message, /账号状态/)
+    client.call = renewed
+    await app.resume()
+    assert.equal(current().urgentDays, 8)
+    assert.equal(current().error, false)
+})
+
+test('同一会话连续两次缺页仍保留完整作业；新会话部分失败不拼入旧会话的结果', async () => {
+    const {app, replies, current, data} = inboxFixture()
+    replies.set(page.modernUrl, html(page.modern))
+    await app.restore()
+    await app.actions.login()
+    const original = current().items
+    assert.equal(original.length, 2)
+    replies.set(page.modernUrl, {ok: false, status: 404})
+    for (let i = 0; i < 2; i++) {
+        await app.actions.read()
+        assert.match(current().warning, /保留上次完整结果/)
+        assert.deepEqual(current().items, original)
+    }
+    await app.actions.disconnect()
+    replies.set(page.finalCourseUrl, html(page.fullCourse + '<input id="userId" value="789"><div class="nodata">暂无章节</div>'))
+    await app.actions.login()
+    assert.equal(current().items.length, 0)
+    assert.equal(data.get(await cacheKey('example')).items.length, 0)
+})
+
 test('等待登录时可取消并释放交互窗口', async () => {
     const {app, trace, client, current} = fixture()
     const start = Promise.withResolvers()
@@ -858,6 +908,170 @@ test('等待登录时可取消并释放交互窗口', async () => {
     assert.equal(current().connected, false)
     assert.equal(current().busy, null)
     assert(!trace.includes('get'))
+})
+
+test('重登后课程目录失败，旧课程和新通知不混用，也不能提交旧作业待办', async () => {
+    const {app, client, replies} = inboxFixture()
+    replies.set(page.modernUrl, html(page.modern))
+    await app.resume()
+    await app.actions.login()
+    const oldItem = app.state.items[0]
+    assert.ok(oldItem)
+    await app.actions.disconnect()
+    replies.set(catalogUrl, html('无法识别的目录'))
+    replies.set(page.inboxUrl, html(page.inboxResult.replace('fixture-01','another')))
+    let writes = 0
+    const call = client.call
+    client.call = async method => {
+        if (method === 'todos.save') writes++
+        return method.startsWith('todos.') ? {ok: true, data: []} : call(method)
+    }
+    await app.actions.login()
+    assert.equal(app.state.error, true)
+    assert.equal(app.state.items.length + app.state.messages.length + app.state.exams.length + app.state.learning.length, 0)
+    await app.actions.syncTodos(oldItem)
+    await app.actions.syncTodos()
+    assert.equal(writes, 0)
+    assert.match(app.state.message, /本次登录/)
+    replies.set(catalogUrl, html(page.catalog))
+    await app.actions.read()
+    assert.equal(app.state.items.length, 2)
+    assert.equal(app.state.messages[0].id, 'another')
+    app.dispose()
+})
+
+test('重启后可按上次核实的账号范围清理，删除失败允许重试，保留拒收和其他账号数据', async () => {
+    const {app, client, data, replies} = inboxFixture()
+    replies.set(page.modernUrl, html(page.modern))
+    const vault = new Map([['inbox.saved.other.untouched', 'other']])
+    client.secrets = {
+        async keys() {return [...vault.keys()]},
+        async get(name) {return vault.get(name)},
+        async set(name, value) {vault.set(name, value)},
+        async delete() {throw new Error('删除失败，请重试。')}
+    }
+    await app.resume()
+    await app.actions.login()
+    await app.actions.markRead(app.state.messages[0].id)
+    await app.actions.toggleCourse('101:201')
+    assert.equal(vault.size, 2)
+    assert.ok([...data.keys()].some(k => k.startsWith('sections.')))
+    app.dispose()
+    const second = controller(client, () => {})
+    await second.resume()
+    assert.ok(second.state.syncedAt)
+    assert.equal(Object.hasOwn(second.state, 'scope'), false)
+    await second.actions.clear()
+    assert.equal(second.state.error, true)
+    assert.equal(vault.size, 2)
+    client.secrets.delete = async name => { vault.delete(name) }
+    await second.actions.clear()
+    assert.equal(second.state.error, false)
+    assert.deepEqual([...vault.keys()], ['inbox.saved.other.untouched'])
+    assert.ok([...data.keys()].every(k => !k.startsWith('inbox.read.') && !k.startsWith('sections.')))
+    assert.ok([...data.keys()].some(k => k.startsWith('inbox.muted.')))
+    await second.actions.login()
+    assert.equal(second.state.messages[0].localRead, false)
+    second.dispose()
+})
+
+test('无账号范围的历史缓存不会猜测或删除安全存储，清理结果说明范围', async () => {
+    const {app, client, data} = inboxFixture()
+    const key = await cacheKey('example')
+    await app.restore()
+    await app.actions.setUrgentDays(7)
+    data.set(key, {...data.get(key), scope:'invalid'})
+    client.secrets = {async keys() {throw Error('不应枚举')}}
+    app.dispose()
+    const next = controller(client, () => {})
+    await next.restore()
+    await next.actions.clear()
+    assert.equal(next.state.error, false)
+    assert.match(next.state.message, /归属未确认/)
+})
+
+test('缺页沿用完整作业时新标记和取消标记都可以持久化', async () => {
+    const {app, replies, data, client} = inboxFixture()
+    replies.set(page.modernUrl, html(page.modern))
+    await app.resume()
+    await app.actions.login()
+    replies.set(page.modernUrl, {ok: false, status: 404})
+    await app.actions.read()
+    assert.match(app.state.warning, /保留上次完整结果/)
+    for (const expected of [1, 0]) {
+        await app.actions.toggleHandled(app.state.items[0])
+        assert.equal(data.get(await cacheKey('example')).handled.length, expected)
+        const reader = controller(client, () => {})
+        await reader.resume()
+        assert.equal(reader.state.handled.length, expected)
+        reader.dispose()
+    }
+    app.dispose()
+})
+
+test('课程存储满时作业考试和学习结果仍可查看，显式修改报错且不污染持久化状态', async () => {
+    const {app, client, data} = fixture()
+    const key = await cacheKey('example')
+    await app.resume()
+    await app.actions.setUrgentDays(8)
+    const previous = structuredClone(data.get(key))
+    const set = client.storage.set
+    client.storage.set = async (k, value) => {
+        if (k === key) throw Error('空间不足')
+        return set(k, value)
+    }
+    await app.actions.login()
+    assert.deepEqual([app.state.items.length, app.state.exams.length, app.state.learning.length], [2, 1, 3])
+    assert.match(app.state.message, /缓存未能保存/)
+    assert.deepEqual(data.get(key), previous)
+    await app.actions.toggleHandled(app.state.items[0])
+    assert.equal(app.state.error, true)
+    assert.deepEqual(app.state.handled, [])
+    client.storage.set = set
+    await app.actions.setUrgentDays(6)
+    assert.equal(data.get(key).items.length, 2)
+    assert.equal(data.get(key).urgentDays, 6)
+    app.dispose()
+})
+
+test('取消后立即刷新不能重新获得六个请求名额，等待中的本轮可以独立取消', async t => {
+    const {app, client} = inboxFixture()
+    t.mock.method(performance, 'now', () => 100)
+    const fetch = client.net.fetch
+    let starts = 0
+    const first = Promise.withResolvers()
+    client.net.fetch = async req => {
+        if (++starts === 6) first.resolve()
+        return fetch(req)
+    }
+    await app.resume()
+    const initial = app.actions.login()
+    await first.promise
+    app.actions.cancel()
+    await initial
+    const retry = app.actions.read()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(starts, 6)
+    app.actions.cancel()
+    await retry
+    assert.equal(app.state.busy, null)
+    app.dispose()
+})
+
+test('批量写入逐条复核截止时间，等待中逾期的项目单独计数', async t => {
+    let now = Date.parse('2026-12-01T00:00:00Z')
+    t.mock.method(Date, 'now', () => now)
+    const task = {courseId:'1',classId:'2',title:'合成作业',courseName:'合成课程',
+        deadline:new Date(now+1000).toISOString(),status:'pending'}
+    const writes = []
+    const text = await addTodos({async call(method, value) {
+        if (method === 'todos.list') return {ok:true, data:[]}
+        writes.push(value)
+        now += 2000
+        return {ok:true, data:value}
+    }}, [{...task, id:'1'}, {...task, id:'2'}], [], async () => {})
+    assert.equal(writes.length, 1)
+    assert.match(text, /已有的 0 项.*1 项.*逾期/)
 })
 
 test('所有课程失败时保留可读的失败阶段，隐藏地址参数与敏感字段', async () => {
@@ -963,4 +1177,52 @@ test('待办按课程、班级和作业号去重，无截止日期不捏造日�
     assert(!rows[1].notes.includes('http'))
     const dated = toTodo(items[0])
     assert.equal(Date.parse(dated.dueDate + 'T' + dated.dueTime), Date.parse(items[0].deadline))
+})
+
+test('缓存临时不可用，恢复焦点后重读同一账号，不能拿空状态覆盖本地设置', async () => {
+    const {app, client, data} = fixture()
+    await app.restore()
+    await app.actions.setUrgentDays(8)
+    app.dispose()
+    const get = client.storage.get
+    client.storage.get = async () => { throw Error('unavailable') }
+    const next = controller(client, () => {})
+    await next.resume()
+    assert.equal(next.state.error, true)
+    await next.actions.setUrgentDays(5)
+    assert.equal(data.get(await cacheKey('example')).urgentDays, 8)
+    client.storage.get = get
+    await next.resume()
+    assert.equal(next.state.urgentDays, 8)
+    assert.equal(next.state.error, false)
+    assert.equal(data.get(await cacheKey('example')).urgentDays, 8)
+    next.dispose()
+})
+
+test('初次账号检查中断，宿主恢复后点击一次登录就能打开窗口', async () => {
+    const {app, client, trace} = fixture()
+    const call = client.call
+    client.call = async () => ({ok: false, error: '暂不可用'})
+    await app.resume()
+    assert.equal(app.state.error, true)
+    client.call = call
+    client.browser.waitForReturn = async () => { throw Error('窗口已关闭') }
+    await app.actions.login()
+    assert.deepEqual(trace, ['login', 'close'])
+    assert.match(app.state.message, /登录窗口已关闭/)
+    app.dispose()
+})
+
+test('已完成同步才收到的取消命令不应阻断下一次自动刷新', async t => {
+    const {app, client} = inboxFixture()
+    await app.restore()
+    await app.actions.login()
+    assert.equal(app.state.busy, null)
+    const later = Date.now() + 6 * 60_000
+    t.mock.method(Date, 'now', () => later)
+    app.actions.cancel()
+    client.net.fetch = async () => ({ok:false, status:429, body:'', headers:{}})
+    await app.resume()
+    assert.equal(app.state.busy, 'read')
+    app.dispose()
 })

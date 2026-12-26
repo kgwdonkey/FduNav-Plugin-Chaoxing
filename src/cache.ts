@@ -1,4 +1,4 @@
-import type {PluginClient} from '@host/plugin-sdk'
+import type {SchoolClient} from './services.ts'
 import {itemKey, type Exam, type Homework, type InboxCourse, type InboxMessage, type LearningItem, type ViewState} from './model.ts'
 
 export const emptyInbox = () => ({
@@ -11,6 +11,10 @@ export const emptyCache = () => ({
     knowledgeCount: 0, lockedCount: 0, warning: undefined, examWarning: undefined, learningWarning: undefined,
     statsSummary: undefined
 })
+
+export function initialState(): ViewState {
+    return {...emptyCache(), ...emptyInbox(), urgentDays: 3, connected: false, busy: null, message: '', error: false}
+}
 
 export function withoutLinks(items: Homework[]) {
     return items.map(item => ({...item, url: null}))
@@ -66,23 +70,24 @@ export function validLearning(item: LearningItem) {
 }
 
 export type Cache = Pick<ViewState, 'courseCount' | 'semester' | 'urgentDays' | 'syncedAt' | 'items' | 'handled' |
-    'examSyncedAt' | 'exams' | 'learningSyncedAt' | 'learning' | 'knowledgeCount' | 'lockedCount'>
+    'examSyncedAt' | 'exams' | 'learningSyncedAt' | 'learning' | 'knowledgeCount' | 'lockedCount'> & {scope?: string}
 
 export function cacheData(state: ViewState, last: Cache | null = null): Cache {
     const {courseCount, semester, urgentDays} = state
     const saved = last?.semester === semester ? last : emptyCache()
     const homework = state.warning ? saved : state
+    const ids = new Set(homework.items.filter(item => item.status === 'pending').map(itemKey))
     const exams = state.examWarning ? saved : state
     const learning = state.learningWarning || !state.learningSyncedAt && state.learning.length ? saved : state
     return {
-        courseCount, semester, urgentDays, syncedAt: homework.syncedAt, handled: homework.handled,
+        courseCount, semester, urgentDays, syncedAt: homework.syncedAt, handled: state.handled.filter(id => ids.has(id)),
         items: withoutLinks(homework.items), exams: exams.exams, examSyncedAt: exams.examSyncedAt,
         learning: learning.learning, learningSyncedAt: learning.learningSyncedAt,
         knowledgeCount: learning.knowledgeCount, lockedCount: learning.lockedCount
     }
 }
 
-export async function loadCache(storage: PluginClient['storage'], key: string): Promise<Cache | null> {
+export async function loadCache(storage: SchoolClient['storage'], key: string): Promise<Cache | null> {
     const data = await storage.get<Cache>(key)
     if (!data) return null
     if (!Array.isArray(data.items) || !data.items.every(validItem) ||
@@ -97,6 +102,7 @@ export async function loadCache(storage: PluginClient['storage'], key: string): 
         && Number.isSafeInteger(data.knowledgeCount) && Number.isSafeInteger(data.lockedCount) &&
         data.knowledgeCount >= data.lockedCount && data.lockedCount >= 0
     return {
+        scope: typeof data.scope === 'string' && /^[a-f0-9]{64}$/.test(data.scope) ? data.scope : undefined,
         items: withoutLinks(data.items), semester: data.semester, syncedAt: data.syncedAt, courseCount: data.courseCount,
         exams: withExams ? data.exams : [], examSyncedAt: withExams ? data.examSyncedAt : null,
         learning: withLearning ? data.learning : [], learningSyncedAt: withLearning ? data.learningSyncedAt : null,

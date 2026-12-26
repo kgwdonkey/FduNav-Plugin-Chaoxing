@@ -80,6 +80,8 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
     const feedback = el('#feedback')
     const header = el('header')
     const receipt = el('#receipt')
+    let receiptFor = ''
+    const assignmentKeys = new WeakMap<Element, string>()
     let state: ViewState
     let selected: Homework | undefined
     let handled: Set<string>
@@ -94,6 +96,29 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
             render(state, true)
         }
     }
+    el('#views').onkeydown = event => {
+        if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+        const index = tabs.findIndex(tab => event.target === el('#tab-' + tab))
+        if (index < 0) return
+        const next = event.key === 'ArrowRight' ? (index + 1) % tabs.length :
+            event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length :
+                event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : -1
+        if (next < 0) return
+        event.preventDefault()
+        const tab = el('#tab-' + tabs[next])
+        tab.focus()
+        tab.click()
+    }
+    root.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat ||
+            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+            event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement ||
+            root.querySelector('dialog[open]')) return
+        const back = active === 'inbox' ? el('#inboxBack') : el('#back')
+        if (!back.checkVisibility()) return
+        event.preventDefault()
+        back.click()
+    })
     for (const [id, name] of Object.entries(sections)) section.add(new Option(name, id))
     for (let i = 0; i <= 30; i++) urgentDays.add(new Option(i ? i + ' 天' : '截止当天', String(i)))
 
@@ -149,7 +174,7 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
     }
 
     function showDetail(item: Homework, button: HTMLButtonElement, now: number) {
-        if (feedback.parentElement === receipt && (!selected || itemKey(item) !== itemKey(selected))) feedback.hidden = true
+        if (feedback.parentElement === receipt && itemKey(item) !== receiptFor) feedback.hidden = true
         selected = item
         current?.removeAttribute('aria-current')
         current = button
@@ -178,7 +203,7 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
         el('#handled span').textContent = marked ? '本地已处理' : '标记为本地已处理'
         el('#handled').hidden = item.status !== 'pending'
         el('#single').hidden = !canSync(item, handled, now)
-        el('#open').hidden = !state.connected || !item.url
+        el('#open').hidden = !state.connected || !(item.url || item.canOpen)
     }
 
     function renderList() {
@@ -187,7 +212,8 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
             course: course.value, query: search.value, section: section.value
         })
         const previous = selected && itemKey(selected)
-        const focus = list.contains(document.activeElement)
+        const focus = document.activeElement && assignmentKeys.get(document.activeElement)
+        let focusTarget: HTMLButtonElement | undefined
         const content = document.createDocumentFragment()
         let match: {item: Homework, button: HTMLButtonElement} | undefined
         for (const {section: id, rows} of groups) {
@@ -198,13 +224,16 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
             for (const item of rows) {
                 const button = document.createElement('button')
                 button.append(label(item.title, 'strong'), label(item.courseName), label(deadlineLabel(item, now), 'time'))
+                const id = itemKey(item)
+                assignmentKeys.set(button, id)
+                if (id === focus) focusTarget = button
                 button.onclick = () => {
                     showDetail(item, button, Date.now())
                     main.classList.add('reading')
                     detail.scrollTop = 0
                     if (el('#back').checkVisibility()) el('#back').focus()
                 }
-                if (!match || itemKey(item) === previous) match = {item, button}
+                if (!match || id === previous) match = {item, button}
                 content.append(button)
             }
         }
@@ -213,7 +242,7 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
         el('#empty').hidden = !!match
         if (match) {
             showDetail(match.item, match.button, now)
-            if (focus) current?.focus({preventScroll: true})
+            if (focus) (focusTarget ?? current)?.focus({preventScroll: true})
         } else {
             resetSelection()
             el('#empty p').textContent = state.items.length ? '没有符合条件的作业'
@@ -274,6 +303,7 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
     function itemAction(action: (item: Homework) => void) {
         return () => {
             if (!selected) return
+            receiptFor = itemKey(selected)
             receipt.append(feedback)
             action(selected)
         }
@@ -341,7 +371,7 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
         if (!message && !cached) message = state.connected ? '已连接学习通，可以刷新本学期课程。'
             : '查看作业、考试、学习进度和收件箱。'
         if ((!cached || syncing || !state.connected) && feedback.parentElement !== header) header.append(feedback)
-        feedback.hidden = !message
+        feedback.hidden = !message || feedback.parentElement === receipt && (!selected || itemKey(selected) !== receiptFor)
         el('#message').textContent = message
         feedback.classList.toggle('error', state.error)
         el('#progress').toggleAttribute('hidden', !syncing)
@@ -368,6 +398,9 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
         for (const button of root.querySelectorAll<HTMLButtonElement>('header button, #detail button')) {
             button.disabled = !!state.busy && button.id !== 'back' && button.id !== 'cancel'
         }
+        for (const id of ['save', 'clear', 'disconnect', 'confirm']) {
+            el<HTMLButtonElement>('#' + id).disabled = !!state.busy
+        }
         el('#login').hidden = syncing || (state.connected && !retry)
         el('#login').classList.toggle('primary', !state.connected)
         el('#login span').textContent = retry ? '重新登录' : '登录并同步'
@@ -378,6 +411,7 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
         el('#disconnect').hidden = !state.connected
         el('#clear').hidden = !cached && !state.handled.length
         main.hidden = !cached || active !== 'homework'
+        if (!panel.hidden) learning.remember()
         panel.hidden = !cached || active === 'homework' || active === 'inbox'
         if (!inboxPanel.hidden && (active !== 'inbox' || !state.connected || !cached)) inbox.clear()
         inboxPanel.hidden = !cached || active !== 'inbox'
@@ -389,6 +423,7 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
         }
         welcome.hidden = cached
         if (!cached) {
+            receiptFor = ''
             learning.clear()
             lastLearning = undefined
             options.close()
@@ -406,10 +441,7 @@ export function createView(root: HTMLElement, actions: Actions): (state: ViewSta
             if (!switching && lastLearning?.stamp === stamp && lastLearning.count === count && lastLearning.empty === empty &&
                 (!learningPending || sameRows(state.learning, previousState.learning))) return
             const rows = active === 'exam' ? state.exams : state.learning.filter(item => item.kind === active)
-            const scroll = el('#learningScroll')
-            const offset = switching ? 0 : scroll.scrollTop
             learning.show(active, rows, empty)
-            scroll.scrollTop = offset
             lastLearning = {stamp, count, empty}
             return
         }

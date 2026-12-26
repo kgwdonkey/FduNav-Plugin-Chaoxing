@@ -1,11 +1,11 @@
-import type {PluginClient} from '@host/plugin-sdk'
+import type {SchoolClient} from './services.ts'
 import manifest from '../plugin.json' with {type: 'json'}
 import {itemKey, type Actions, type Course, type ViewState} from './model.ts'
 import {matchCourses} from './inbox-courses.ts'
 import {catalogUrl, detailUrl} from './parser.ts'
-import {readMessages, readSemester, WindowClosed} from './reader.ts'
+import {type Batch, readMessages, readSemester, WindowClosed} from './reader.ts'
 import {createReadPool} from './read-pool.ts'
-import {type Cache, cacheData, cacheKey, digest, emptyCache, emptyInbox, loadCache, withoutLinks} from './cache.ts'
+import {type Cache, cacheData, cacheKey, digest, emptyCache, emptyInbox, initialState, loadCache, withoutLinks} from './cache.ts'
 import {localInbox} from './local-inbox.ts'
 import {studyCache} from './study-cache.ts'
 import {addTodos} from './todos.ts'
@@ -13,17 +13,16 @@ import {addTodos} from './todos.ts'
 const loginUrl = 'https://passport2.chaoxing.com/login?refer=' + encodeURIComponent(catalogUrl)
 const returnUrl = catalogUrl.split('?')[0]
 
-function initialState(): ViewState {
-    return {...emptyCache(), ...emptyInbox(), urgentDays: 3, connected: false, busy: null, message: '', error: false}
-}
-
-export function controller(client: PluginClient, render: (state: ViewState, progressOnly?: boolean) => void) {
+export function controller(client: SchoolClient, render: (state: ViewState, progressOnly?: boolean) => void) {
     let state = initialState()
     let sessionId = ''
+    let requests: {lifetime: AbortController; pool: ReturnType<typeof createReadPool>} | undefined
     let loadedSession = ''
-    let owner: string | undefined
+    let owner: {username: string; identity: string} | undefined
+    const complete = new Set<Batch['kind']>()
     let key = ''
     let saved: Cache | null = null
+    let retryCache = false
     let scope = ''
     let inboxStore = localInbox(client, '')
     const inboxRoster = new Map<string, Omit<Course, 'url'>>()
@@ -49,6 +48,9 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
         const current = sessionId
         sessionId = ''
         loadedSession = ''
+        requests?.lifetime.abort()
+        requests = undefined
+        complete.clear()
         inboxRoster.clear()
         blockedStats.clear()
         lastSyncEnd = 0
@@ -71,17 +73,28 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
     async function account() {
         const result = await client.call('accounts.getState')
         if (!result.ok) throw new Error('无法确认 FduNav 账号状态。')
-        return result.data.status === 'signed-in' ? result.data.username ?? '' : ''
+        const {username, status, lastLogin} = result.data
+        return {username: status === 'signed-in' ? username ?? '' : '', identity: JSON.stringify([username, status, lastLogin])}
+    }
+
+    async function identify(current: Awaited<ReturnType<typeof account>>) {
+        key = current.username ? await cacheKey(current.username) : ''
+        owner = current
+    }
+
+    function resetAccount() {
+        closeSession()
+        bind('')
+        owner = undefined
+        key = ''
+        saved = null
+        retryCache = false
     }
 
     async function checkAccount() {
         const current = disposed ? undefined : await account()
-        if (disposed || owner === undefined || current !== owner) {
-            closeSession()
-            bind('')
-            owner = undefined
-            key = ''
-            saved = null
+        if (disposed || !owner || current?.identity !== owner.identity) {
+            resetAccount()
             update({...initialState(), busy: operation ? 'save' : null})
             throw new Error('FduNav 账号已变化，请重新打开学习通。')
         }
@@ -89,25 +102,27 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
 
     async function restore() {
         if (state.busy || disposed) return
+        const current = await account().catch(() => undefined)
+        if (state.busy || disposed || !retryCache && current && current.identity === owner?.identity) return
+        resetAccount()
+        if (!current) {
+            update({...initialState(), error: true, message: '无法确认 FduNav 账号状态，请重试。'})
+            return
+        }
+        update({...initialState(), busy: 'save'})
         try {
-            const username = await account()
-            if (username === owner || state.busy || disposed) return
-            closeSession()
-            bind('')
-            key = ''
-            owner = undefined
-            saved = null
-            update({...initialState(), busy: 'save'})
-            key = username ? await cacheKey(username) : ''
-            owner = username
+            await identify(current)
             saved = key ? await loadCache(client.storage, key) : null
+            await checkAccount()
             if (saved) {
-                await checkAccount()
-                update(saved)
+                const {scope: cachedScope, ...results} = saved
+                if (cachedScope) bind(cachedScope)
+                update(results)
             }
             update({busy: null})
         } catch {
             closeSession()
+            retryCache = true
             update({...initialState(), error: true, message: '无法读取当前账号的本地缓存，请重新同步。'})
         }
     }
@@ -118,6 +133,7 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
         operation = request
         update({busy, message: '', error: false})
         try {
+            if (busy === 'login' && !owner) await identify(await account())
             await checkAccount()
             request.signal.throwIfAborted()
             await work(request.signal)
@@ -137,13 +153,19 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
         }
     }
 
-    async function commit(change: Partial<ViewState>) {
+    async function commit(change: Partial<ViewState>, onCacheFailure?: () => void) {
         const updated = {...state, ...change}
         if (key) {
+            if (retryCache) throw new Error('尚未读取本机缓存，请重试后再保存。')
             const next = cacheData(updated, saved)
-            await client.storage.set(key, next).catch(() => {
-                throw new Error('本地缓存写入失败，请检查插件存储。')
-            })
+            if (scope && updated.semester) next.scope = scope
+            try {
+                await client.storage.set(key, next)
+            } catch {
+                if (!onCacheFailure) throw new Error('本地缓存写入失败，请检查插件存储。')
+                onCacheFailure()
+            }
+            await checkAccount()
             saved = next
         }
         update(change)
@@ -166,13 +188,13 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
     }
 
     async function sync(signal: AbortSignal, mode: 'login' | 'manual' | 'incremental' | 'auto') {
-        if (!sessionId) throw new WindowClosed()
+        if (!sessionId || !requests) throw new WindowClosed()
         autoPaused = false
         update({busy: 'read', connected: true})
         const started = performance.now()
         const interrupted = new AbortController()
         const active = AbortSignal.any([signal, interrupted.signal])
-        const pool = createReadPool(active)
+        const {pool} = requests
         const inboxTask = readMessages(client.net, sessionId, active, progress, pool).catch(error => {
             interrupted.abort(error)
             return null
@@ -189,6 +211,7 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
         const recent = state.learningSyncedAt && Date.now() - Date.parse(state.learningSyncedAt) < 30 * 60_000
         let inboxApplied = false
         let cacheFailed = false
+        const publish = (change: Partial<ViewState>) => commit(change, () => { cacheFailed = true })
         const batches = readSemester(client.net, sessionId, active, progress, {
             pool,
             courseNodes: manifest.hostPermissions.includes('https://mooc1-api.chaoxing.com'),
@@ -212,11 +235,11 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
                 await checkAccount()
                 signal.throwIfAborted()
                 const {semester, courseCount, syncedAt, warning} = batch
-                const keep = (time: string | null, previous?: string) => !!(warning && time && !previous)
+                const keep = warning && complete.has(batch.kind)
                 const retained = '保留上次完整结果。' + warning
                 if (batch.kind === 'homework') {
                     const same = loadedSession === sessionId && semester === state.semester
-                    const nextScope = batch.student ? await digest(JSON.stringify([owner || null, batch.student])) : ''
+                    const nextScope = batch.student ? await digest(JSON.stringify([owner?.username || null, batch.student])) : ''
                     if (same && scope && nextScope && scope !== nextScope) throw new WindowClosed()
                     if (!same || nextScope && scope !== nextScope) bind(nextScope)
                     if (batch.historyAvailable) inboxRoster.clear()
@@ -225,23 +248,27 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
                     inboxApplied = true
                     const keys = new Set(batch.items.filter(item => item.status === 'pending').map(itemKey))
                     const handled = same ? state.handled.filter(id => keys.has(id)) : []
-                    if (same && keep(state.syncedAt, state.warning)) {
-                        await commit({warning: retained})
+                    if (!same) {
+                        complete.clear()
+                        saved = null
+                    }
+                    if (same && keep) {
+                        await publish({warning: retained})
                     } else {
-                        await commit({
+                        await publish({
                             ...(!same ? emptyCache() : {}), semester, courseCount, items: batch.items, handled, warning,
                             syncedAt: warning && !batch.items.length ? null : syncedAt
                         })
                     }
                     loadedSession = sessionId
                 } else if (batch.kind === 'exam') {
-                    await commit(keep(state.examSyncedAt, state.examWarning) ? {examWarning: retained} : {
+                    await publish(keep ? {examWarning: retained} : {
                         exams: batch.exams, examWarning: warning, examSyncedAt: warning && !batch.exams.length ? null : syncedAt
                     })
                 } else {
                     const summary = batch.statsSummary + '\n本轮用时 ' + ((performance.now() - started) / 1000).toFixed(1) +
                         ' 秒 · 查询卡片 ' + batch.cardQueries + ' 次 · 复用 ' + batch.reusedCount + ' 节'
-                    await commit(keep(state.learningSyncedAt, state.learningWarning) ?
+                    await publish(keep ?
                         {learningWarning: retained, statsSummary: '列表沿用上次完整结果。本轮' + summary} : {
                         learning: batch.learning, learningWarning: warning,
                         statsSummary: summary,
@@ -249,9 +276,10 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
                         learningSyncedAt: warning && !batch.learning.length ? null : syncedAt
                     })
                 }
+                if (!warning) complete.add(batch.kind)
             }
         } catch (error) {
-            if (!inboxApplied && !active.aborted && !(error instanceof WindowClosed) && sessionId) {
+            if (!inboxApplied && !active.aborted && !(error instanceof WindowClosed) && sessionId && loadedSession === sessionId) {
                 await applyInbox()
             }
             if (!state.learningSyncedAt && state.learning.length) update({learningWarning: '知识点同步已中断，仅显示已读取的部分。'})
@@ -262,7 +290,7 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
             throw new Error(state.warning || state.examWarning || state.learningWarning || '学习通未返回可用的课程数据。')
         }
         lastSyncEnd = Date.now()
-        update({message: cacheFailed ? '本机章节缓存未能保存，当前结果仍可查看。' : ''})
+        update({message: cacheFailed ? '部分本地缓存未能保存，当前结果仍可查看，重启后请重新同步。' : ''})
     }
 
     const actions: Actions = {
@@ -270,14 +298,18 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
             if (!client.browser.waitForReturn) throw new Error('请更新 FduNav 以使用交互网页登录。')
             closeSession()
             bind('')
-            update({...emptyInbox(), connected: false, items: withoutLinks(state.items),
+            saved = null
+            retryCache = false
+            update({...emptyCache(), ...emptyInbox(), connected: false,
                 message: '请在超星窗口完成登录，随后会自动同步。'})
             const opened = await client.browser.open({
                 url: loginUrl, title: '超星学习通 · 登录', allowedOrigins: manifest.hostPermissions
-            })
+            }, signal)
             sessionId = opened.sessionId
+            const lifetime = new AbortController()
+            requests = {lifetime, pool: createReadPool(lifetime.signal)}
             signal.throwIfAborted()
-            await client.browser.waitForReturn(sessionId, returnUrl).catch(error => {
+            await client.browser.waitForReturn(sessionId, returnUrl, signal).catch(error => {
                 if (error instanceof Error && /超时/.test(error.message)) throw new Error('登录已超时，请重新登录。')
                 if (error instanceof Error && /窗口已关闭|窗口不存在/.test(error.message)) {
                     throw new Error('登录窗口已关闭，尚未返回课程页。')
@@ -290,8 +322,9 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
         }),
         read: force => run('read', signal => sync(signal, force ? 'manual' : 'incremental')),
         cancel: () => {
+            if (state.busy !== 'read' && state.busy !== 'login') return
             autoPaused = true
-            if (state.busy === 'read' || state.busy === 'login') operation?.abort()
+            operation?.abort()
             if (state.busy === 'login') closeSession()
         },
         disconnect: () => run('save', async () => {
@@ -299,12 +332,17 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
             update({...emptyInbox(), connected: false, items: withoutLinks(state.items), message: '已断开学习通登录。'})
         }),
         clear: () => run('save', async () => {
+            const unverified = !scope
             await enqueue(async () => {
+                await checkAccount()
                 await inboxStore.clear()
                 await studies.clear()
                 inboxRoster.clear()
+                complete.clear()
             })
-            await commit({...emptyCache(), ...emptyInbox(), message: '已清除学习通缓存和本地标记。'})
+            await commit({...emptyCache(), ...emptyInbox(), message: unverified ?
+                '已清除课程缓存和本次标记。旧记录归属未确认，请登录对应学习通账号后再清理通知和章节。' :
+                '已清除学习通缓存和本地标记。'})
         }),
         toggleCourse: courseKey => enqueue(async () => {
             const course = state.inboxCourses.find(row => row.key === courseKey)
@@ -354,7 +392,8 @@ export function controller(client: PluginClient, render: (state: ViewState, prog
             await commit({handled: [...handled]})
         }),
         syncTodos: item => run('todos', async () => {
-            if (!owner) throw new Error('请先登录 FduNav 再同步待办。')
+            if (!owner?.username) throw new Error('请先登录 FduNav 再同步待办。')
+            if (sessionId && loadedSession !== sessionId) throw new Error('请先完成本次登录的课程同步。')
             if (item && !state.items.includes(item)) return
             const message = await addTodos(client, item ? [item] : state.items, state.handled, checkAccount)
             update({message})

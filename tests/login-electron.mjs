@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import {EventEmitter, once} from 'node:events'
 import {setTimeout as delay} from 'node:timers/promises'
 import {app, BrowserWindow} from 'electron'
-import {createPluginAccess} from '@host/plugin-access'
+import {createPluginAccess} from '@access'
 import {parsePluginManifest} from '@host/plugin-manifest'
 import plugin from '../plugin.json' with {type: 'json'}
 import {catalogUrl} from '../src/parser.ts'

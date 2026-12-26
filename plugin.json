@@ -2,7 +2,7 @@
   "apiVersion": 1,
   "id": "io.github.kgwdonkey.chaoxing",
   "name": "超星学习通",
-  "version": "0.5.9",
+  "version": "0.5.11",
   "description": "自动汇总本学期作业、考试、视频进度和单元小测，查看学习通收件箱，支持将未交作业添加到 FduNav 待办。需要宿主支持交互网页会话。",
   "permissions": ["accounts", "todos"],
   "accessPermissions": ["browser", "browser-session", "net"],

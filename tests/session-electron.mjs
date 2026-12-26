@@ -7,7 +7,7 @@ import {setTimeout as delay} from 'node:timers/promises'
 import {gzipSync} from 'node:zlib'
 import {app, BrowserWindow, screen} from 'electron'
 import {browserPolicy, browserReadTarget} from '@host/network/browser-policy'
-import {createPluginAccess} from '@host/plugin-access'
+import {createPluginAccess} from '@access'
 import {parsePluginManifest} from '@host/plugin-manifest'
 
 const cert = readFileSync('cert.pem')
@@ -54,15 +54,17 @@ function verifyReadPolicy() {
     assert.equal(read({method: 'GET', responseType: 'text', responseHeaders: ['Content-Type', 'Location']}).href, url)
     for (const target of [other, portal + ':444', 'http://portal.example.org', 'https://user@portal.example.org',
         'https://portal.example.org.invalid', 'blob:' + portal + '/id']) {
-        assert.throws(() => read({url: target}), /超出插件授权范围/)
+        assert.throws(() => read({url: target}), /超出插件授权范围|不在当前会话范围内/)
     }
 
     const site = 'https://elearning.fudan.edu.cn'
     const wildcard = 'https://*.fudan.edu.cn'
-    const explicit = browserPolicy({url: site, allowedOrigins: [site, wildcard]}, [wildcard])
+    const allowed = {url: site, allowedOrigins: [site, wildcard]}
+    if (FDUNAV_LEGACY_BRIDGE) assert.throws(() => browserPolicy(allowed, [wildcard]), /不在当前会话范围内/)
+    const explicit = browserPolicy(allowed, FDUNAV_LEGACY_BRIDGE ? [site, wildcard] : [wildcard])
     assert.equal(browserReadTarget({url: site}, undefined, explicit.origins).origin, site)
     for (const target of [wildcard, 'https://mail.fudan.edu.cn']) {
-        assert.throws(() => browserReadTarget({url: target}, undefined, explicit.origins), /超出插件授权范围/)
+        assert.throws(() => browserReadTarget({url: target}, undefined, explicit.origins), /超出插件授权范围|不在当前会话范围内/)
     }
     const identity = browserPolicy({url: site, allowedOrigins: [site], auth: 'fudan-uis'}, [site])
     assert.throws(() => browserReadTarget({url: site}, 'fudan-uis', identity.origins), /宿主身份/)
@@ -145,6 +147,13 @@ async function exercise() {
         return active
     })
     const invoke = (name, input, win = parent, id = manifest.id) => access.invoke(id, name, input, win)
+    if (FDUNAV_LEGACY_BRIDGE) {
+        const wildcard = {...manifest, id: 'test.wildcard', hostPermissions: ['https://*.fudan.edu.cn']}
+        installed.set(wildcard.id, wildcard)
+        const missing = url => invoke('browser.waitForReturn', {sessionId: 'missing', url}, parent, wildcard.id)
+        await assert.rejects(missing('https://xk.fudan.edu.cn/return'), /窗口不存在/)
+        await assert.rejects(missing('https://xk.fudan.edu.cn.invalid/return'), /不在当前会话范围内/)
+    }
     let sessionId
     async function open() {
         const loaded = once(events, 'loaded')
@@ -233,7 +242,7 @@ async function exercise() {
         assert.equal(visits, 1)
         console.log('PASS Electron session cookies, manual 302 and filtered response headers')
 
-        await assert.rejects(navigate(outside + '/list'), /超出插件授权范围/)
+        await assert.rejects(navigate(outside + '/list'), /超出插件授权范围|不在当前会话范围内/)
         await assert.rejects(navigate(portal + '/list', {allowedOrigins: [outside]}), /复用窗口/)
         await assert.rejects(navigate(portal + '/list', {auth: 'fudan-uis'}), /复用窗口/)
         await assert.rejects(navigate(portal + '/list', {}, secondParent), /窗口不存在/)
@@ -244,7 +253,7 @@ async function exercise() {
 
         const wait = (url = portal + '/return', win = parent, id = manifest.id) =>
             invoke('browser.waitForReturn', {sessionId, url}, win, id)
-        await assert.rejects(wait(outside + '/return'), /超出插件授权范围/)
+        await assert.rejects(wait(outside + '/return'), /超出插件授权范围|不在当前会话范围内/)
         await assert.rejects(wait(portal + '/return?ok'), /查询参数/)
         await assert.rejects(wait(portal + '/return#'), /片段/)
         await assert.rejects(wait(portal + '/return', secondParent), /窗口不存在/)
@@ -272,7 +281,7 @@ async function exercise() {
         const first = created
         assert.equal((await read('/list')).status, 200)
         await assert.rejects(wait(), /已收起/)
-        await assert.rejects(navigate(outside + '/list'), /超出插件授权范围/)
+        await assert.rejects(navigate(outside + '/list'), /超出插件授权范围|不在当前会话范围内/)
         await assert.rejects(navigate(portal + '/resource', {}, secondParent), /窗口不存在/)
         await assert.rejects(invoke('browser.open', {sessionId, url: portal + '/resource'}, parent, other.id),
             /窗口不存在/)
@@ -306,8 +315,8 @@ async function exercise() {
         await assert.rejects(invoke('net.fetch', query, parent, other.id), /窗口不存在/)
         await assert.rejects(invoke('net.fetch', query, secondParent), /窗口不存在/)
         await assert.rejects(read('/outside'), /超出插件授权范围/)
-        await assert.rejects(read('/list', {url: outside + '/list'}), /超出插件授权范围/)
-        await assert.rejects(read('/list', {auth: 'fudan-uis'}), /宿主身份/)
+        await assert.rejects(read('/list', {url: outside + '/list'}), /超出插件授权范围|不在当前会话范围内/)
+        await assert.rejects(read('/list', {auth: 'fudan-uis'}), FDUNAV_LEGACY_BRIDGE ? /缺少所需权限/ : /宿主身份/)
         await assert.rejects(read('/list', {method: 'POST'}), /GET 文本查询/)
         await assert.rejects(read('/list', {responseHeaders: ['set-cookie']}), /响应头未获准/)
         await assert.rejects(read('/large'), /8 MiB/)

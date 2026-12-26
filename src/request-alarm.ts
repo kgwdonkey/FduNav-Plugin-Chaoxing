@@ -2,9 +2,10 @@ interface Alarm {
     timer: ReturnType<typeof setTimeout>
     resolve: () => void
     reject: (reason: unknown) => void
+    cleanup: () => void
 }
 
-export function createRequestAlarm(signal: AbortSignal): (ms: number) => Promise<void> {
+export function createRequestAlarm(signal: AbortSignal): (ms: number, request?: AbortSignal) => Promise<void> {
     const pending = new Map<number, Alarm>()
     let sequence = 0
     let worker: Worker | undefined
@@ -23,6 +24,7 @@ export function createRequestAlarm(signal: AbortSignal): (ms: number) => Promise
         if (!alarm) return
         pending.delete(id)
         clearTimeout(alarm.timer)
+        alarm.cleanup()
         alarm.resolve()
     }
 
@@ -30,19 +32,29 @@ export function createRequestAlarm(signal: AbortSignal): (ms: number) => Promise
         release()
         for (const alarm of pending.values()) {
             clearTimeout(alarm.timer)
+            alarm.cleanup()
             alarm.reject(signal.reason)
         }
         pending.clear()
     }, {once: true})
 
-    return async ms => {
+    return async (ms, request) => {
         signal.throwIfAborted()
+        request?.throwIfAborted()
         if (!Number.isFinite(ms) || ms > 2_147_483_647) throw new RangeError('等待时长无效')
         if (ms <= 0) return
         const id = ++sequence
         const duration = Math.ceil(ms)
         return new Promise<void>((resolve, reject) => {
-            pending.set(id, {timer: setTimeout(() => wake(id), duration), resolve, reject})
+            const timer = setTimeout(() => wake(id), duration)
+            const cancel = () => {
+                if (!pending.delete(id)) return
+                clearTimeout(timer)
+                reject(request?.reason)
+            }
+            const cleanup = () => request?.removeEventListener('abort', cancel)
+            pending.set(id, {timer, resolve, reject, cleanup})
+            request?.addEventListener('abort', cancel, {once: true})
             if (disabled || typeof Worker === 'undefined') return
             try {
                 if (!worker) {

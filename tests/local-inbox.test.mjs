@@ -104,3 +104,29 @@ test('安全存储不可用时仍持久保留已读状态，绝不转存明文',
     assert(!JSON.stringify([...regular]).includes(message.content))
     assert(isInboxRead((await localInbox(client, 'profile-A').merge([message]))[0]))
 })
+
+test('枚举故障和单条解密故障可恢复，加载过的有效副本不重复解密', async () => {
+    const {client, vault} = store()
+    const first = localInbox(client, 'profile-A')
+    await first.mark(message)
+    await first.mark(other)
+    const again = localInbox(client, 'profile-A')
+    const {keys, get} = client.secrets
+    client.secrets.keys = async () => { throw Error('locked') }
+    assert.deepEqual(await again.merge([]), [])
+    assert.equal(again.archiveFailed, true)
+    client.secrets.keys = keys
+    const [bad] = vault.keys()
+    const requests = []
+    client.secrets.get = async key => {
+        requests.push(key)
+        if (key===bad && requests.length===1) throw Error('locked')
+        return get(key)
+    }
+    assert.equal((await again.merge([])).length, 1)
+    assert.equal(again.archiveFailed, true)
+    assert.equal((await again.merge([])).length, 2)
+    assert.equal(again.archiveFailed, false)
+    assert.equal(requests.length, 3)
+    assert.equal(requests.at(-1), bad)
+})

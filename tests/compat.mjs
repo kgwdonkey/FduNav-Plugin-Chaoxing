@@ -4,13 +4,15 @@ import {existsSync, lstatSync, readFileSync, readdirSync, realpathSync} from 'no
 import {basename, dirname, join, resolve, sep} from 'node:path'
 import {build} from 'vite'
 
-const host = resolve(process.env.FDUNAV_HOST || join(import.meta.dirname, '../../FduNav-Desktop-Chaoxing'))
+const host = process.env.FDUNAV_HOST ? resolve(process.env.FDUNAV_HOST) : (await import('../scripts/sdk.mjs')).sdk
 const inputs = process.argv.slice(2)
 assert(inputs.length, '请传入解压后的插件目录、源码目录、plugin.json 或存放这些插件的目录')
 
 async function compile(root) {
+    const customServices = existsSync(join(root, 'src/main/plugin-services.ts'))
     const {output} = await build({
         root, configFile: false, envFile: false, logLevel: 'error',
+        ssr: {noExternal: ['semver']},
         plugins: [{
             name: 'compat', enforce: 'pre',
             resolveId(id) {
@@ -20,7 +22,7 @@ async function compile(root) {
                 if (id === '\0electron') return 'export const dialog = {}'
                 if (id === '\0virtual:compat') return `
                     export {parsePluginManifest, pluginEntries} from '/src/main/plugin-manifest.ts'
-                    export {resolveService} from '/src/main/plugin-services.ts'
+                    ${customServices ? "export {resolveService} from '/src/main/plugin-services.ts'" : ''}
                     export {browserPolicy} from '/src/main/network/browser-policy.ts'
                     export {captureRules} from '/src/main/plugin-capture.ts'
                 `
@@ -46,6 +48,7 @@ function packages(input) {
 }
 
 async function elearning({resolveService}, manifest) {
+    assert.equal(typeof resolveService, 'function', '当前宿主不提供旧版教学服务路由')
     const actions = {
         assignments: 'net.request', submission: 'net.request', submitText: 'net.request',
         submitFiles: 'transfer.upload', attachments: 'net.request', attachment: 'transfer.download',

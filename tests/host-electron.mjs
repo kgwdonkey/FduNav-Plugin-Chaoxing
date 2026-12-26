@@ -14,16 +14,23 @@ import {registerGeneralSettingsHandlers} from '@host/general-settings'
 import {catalogUrl} from '../src/parser.ts'
 import * as page from './fixtures.mjs'
 import manifest from '../plugin.json'
+import pkg from '../package.json'
 
 const profile = process.env.FDUNAV_USER_DATA_DIR
 const host = process.env.FDUNAV_HOST
 const root = process.env.FDUNAV_PLUGIN_ROOT
+const native = process.env.FDUNAV_TEST_API === '2'
 const previousPackage = process.env.FDUNAV_TEST_PREVIOUS
 const permissionShot = process.env.FDUNAV_PERMISSION_SHOT === '1' && !previousPackage
 if (permissionShot) app.disableHardwareAcceleration()
 app.setPath('userData', profile)
 app.commandLine.appendSwitch('force-device-scale-factor', '1')
 registerPluginScheme()
+
+function verifyRequests(actual, expected) {
+    assert.deepEqual(actual.slice(0, 2).sort(), [page.inboxUrl, catalogUrl].sort())
+    assert.deepEqual(actual.slice(2), expected.slice(2))
+}
 
 async function waitFor(check, label) {
     for (let attempt = 0; attempt < 240; attempt++) {
@@ -46,15 +53,26 @@ async function exercise() {
             ['1fcfd64c3a84a2a700b200fbe8f84bfd8f1111382d71f5eed7ea0a195eedb15d', '0.5.4'],
             ['1d6139caaf2cc095391e8056d059c91255bd1fe601869ddd9c9bb3956b5a37c1', '0.5.5'],
             ['adb41d8870a66d5ca3c48d5250c2d20fe21d498aa137aa1520c8e9b36f401674', '0.5.6'],
-            ['29012edb0ef8d309fe4ec50d3fae6ecf45f977bdc68c39b7d9eb4c1dabb25db1', '0.5.8']
+            ['29012edb0ef8d309fe4ec50d3fae6ecf45f977bdc68c39b7d9eb4c1dabb25db1', '0.5.8'],
+            ['c1b633f6e694d6429297fa290a4811b4320d3fa1e0b87dba2fe5999065533363', '0.5.9'],
+            ['4261bc5786e894c9e2332cb03fab764f7bd39d9ea8bff7a09129a462ee959b13', '0.5.10'],
+            ['16e1f46e852eae472bca068d01dd355275313841a3b3ceca023a70c20450005a', '1.0.0'],
+            ['e0c841755c68099057a88959170a4a1418e02ae36907b0eaee70aac191bdfd91', '1.0.1']
         ]).get(sha)
         assert.ok(fromVersion)
     }
-    const id = await store.installArchive(previousPackage || join(root, 'package.zip'))
+    const targetArchive = join(root, native ? 'package-api2.zip' : 'package.zip')
+    const archive = previousPackage || targetArchive
+    let usingNative = previousPackage ? fromVersion.startsWith('1.') : native
+    const id = await store.installArchive(archive)
     assert.equal(id, manifest.id)
     await store.setEnabled(id, true)
     assert.equal(store.snapshot(false).installed[0].enabled, true)
-    console.log('PASS PluginStore.installArchive and enable')
+    const installed = store.snapshot(false).installed[0].manifest
+    assert.equal(installed.apiVersion, usingNative ? 2 : 1)
+    assert.equal(installed.version, fromVersion || (native ? pkg.api2Version : manifest.version))
+    if (usingNative) assert.equal(installed.main, 'backend.mjs')
+    console.log('PASS PluginStore.installArchive and enable', installed.version, createHash('sha256').update(await readFile(archive)).digest('hex'))
     const win = new BrowserWindow({
         width: permissionShot ? 1100 : 1210, height: 770, show: false, frame: false,
         webPreferences: {preload: join(host, 'out/preload/index.js'), sandbox: true, contextIsolation: true,
@@ -65,7 +83,7 @@ async function exercise() {
     const account = previousPackage ? {status: 'signed-out', message: ''} :
         {username: 'demo', status: 'signed-in', lastLogin: 'demo', message: ''}
     const accounts = {getState: () => account, sessionEvents: new EventEmitter()}
-    const {register, call} = createBusinessHandlers(event =>
+    const {register, call, dispatch, setRuntime} = createBusinessHandlers(event =>
         event.sender === wc && event.senderFrame === wc.mainFrame, () => win)
     const result = data => ({ok: true, data})
     register('account:state', () => result(account))
@@ -109,7 +127,10 @@ async function exercise() {
     const legacyRequests = [page.inboxUrl, catalogUrl, term, page.courseUrl, middle, list, list + '&pageNum=2', page.legacyUrl,
         ...page.studyPages.keys()]
     const currentRequests = legacyRequests.flatMap(url => url === page.chaptersUrl ? [url, nodes] : [url])
-    const expected = previousPackage ? legacyRequests : currentRequests
+    const priorNodes = ['0.5.9', '0.5.10', '1.0.0', '1.0.1'].includes(fromVersion)
+    const expected = previousPackage && !priorNodes ? legacyRequests : currentRequests
+    const testBoot = native && !previousPackage && process.env.FDUNAV_TEST_BOOT === '1'
+    let pauseLogin = testBoot
     let interactive
     let showing = false
     let arrived = false
@@ -140,6 +161,7 @@ async function exercise() {
             if (url.hostname === 'passport2.chaoxing.com') {
                 logins++
                 assert.equal(url.searchParams.get('refer'), catalogUrl)
+                if (pauseLogin) return html('模拟等待用户确认登录')
                 return html('<script>location.replace(' + JSON.stringify(catalogUrl) + ')</script>')
             }
             if (!arrived && url.href === catalogUrl) {
@@ -155,18 +177,41 @@ async function exercise() {
             return html(pages.get(url.href))
         })
     })
-    const plugins = await registerPluginHandlers(register, accounts, {}, () => win,
-        {db, llm: {}, mainWindow: () => win, prepareTray() {}, changed() {}})
+    const firstGrant = Promise.withResolvers()
+    let held = false
+    const firstCommands = []
+    function bootRegister(channel, handler, scope) {
+        if (channel !== 'plugins:request') return register(channel, handler, scope)
+        register(channel, async (event, input) => {
+            const result = await handler(event, input)
+            if (input.pluginId === id) {
+                if (input.method === 'call') firstCommands.push(input.args[2][1])
+                if (!held && input.method === 'emit' && input.args[0] === 'chaoxing.authorize') {
+                    held = true
+                    await firstGrant.promise
+                }
+            }
+            return result
+        }, scope)
+    }
+    const plugins = await registerPluginHandlers(testBoot ? bootRegister : register, accounts, {}, () => win,
+        {db, dispatch, llm: {}, mainWindow: () => win, prepareTray() {}, changed() {}})
     registerGeneralSettingsHandlers(db, register, () => plugins.pageIds())
+    if (plugins.runtime) {
+        setRuntime(plugins.runtime)
+        await plugins.runtime.sync()
+        assert.deepEqual(plugins.runtime.snapshot(store.snapshot(false)).issues, [])
+    }
     plugins.attach(win)
     assert(plugins.pageIds().includes('plugin.' + id + '/homework'))
     try {
         await win.loadFile(join(host, 'out/renderer/index.html'))
         if (permissionShot) {
             await waitFor(() => wc.executeJavaScript('!!document.querySelector(".app-rail button[title=学习通]")'), 'sidebar')
-            const opened = await wc.executeJavaScript('window.plugins.openManager({tab:"local",host:true})')
+            const opened = await wc.executeJavaScript('(window.fdunav?.host.plugins ?? window.plugins).openManager({tab:"local",host:true})')
             assert.equal(opened.ok, true)
-            const label = '使用临时会话打开网页'
+            if (!native) assert.ok(installed.accessPermissions.includes('browser-session'))
+            const label = plugins.runtime ? '页面 学习通' : '使用临时会话打开网页'
             await waitFor(() => wc.executeJavaScript(`document.querySelector('.plugins-grid .plugin-card.is-enabled')
                 ?.innerText.includes(${JSON.stringify(label)})`), 'browser-session permission')
             await delay(350)
@@ -193,11 +238,11 @@ async function exercise() {
             await mkdir(join(root, 'screenshots'), {recursive: true})
             const image = await wc.capturePage()
             assert(!image.isEmpty())
-            await writeFile(join(root, 'screenshots/host-permissions.png'), image.toPNG())
-            console.log('PASS Host plugin manager permission label', version, image.getSize())
+            await writeFile(join(root, 'screenshots', plugins.runtime ? 'host-pages.png' : 'host-permissions.png'), image.toPNG())
+            console.log('PASS Host plugin manager', label, version, image.getSize())
             return
         }
-        const findFrame = () => wc.mainFrame.frames.filter(f => f.url.startsWith('fdunav-plugin://' + id + '/'))[1]
+        const findFrame = () => wc.mainFrame.frames.filter(f => f.url.startsWith('fdunav-plugin://' + id + '/'))[usingNative ? 0 : 1]
         async function observeAlarm() {
             const frame = wc.mainFrame.frames.find(f => f.url.startsWith('fdunav-plugin://' + id + '/') && f !== findFrame())
             assert(frame)
@@ -241,8 +286,39 @@ async function exercise() {
             return code => frame.executeJavaScript(code)
         }
         let run = await navigate()
+        if (testBoot) {
+            assert.equal(held, true)
+            firstGrant.resolve()
+            await delay(100)
+            assert.deepEqual(firstCommands, ['poll'])
+            assert.equal(opens, 0)
+            console.log('PASS Initial authorization reply held until recovery, no stale command or automatic login')
+        }
         const click = selector => run('document.querySelector(' + JSON.stringify(selector) + ').click()')
-        const verifyAlarm = previousPackage ? undefined : await observeAlarm()
+        if (testBoot) {
+            await click('#login')
+            await waitFor(() => logins === 1 && showing && run('document.querySelector("#cancel").checkVisibility()'), 'login pending')
+            const firstWindow = interactive
+            await click('#cancel')
+            await waitFor(() => firstWindow.isDestroyed() && run('document.querySelector("#login:enabled")?.checkVisibility()'), 'login cancelled')
+            assert.deepEqual(requests, [])
+            assert.equal(opens, 1)
+            assert.equal(showing, false)
+            assert.equal(arrived, false)
+            assert.equal(win.getChildWindows().length, 0)
+            pauseLogin = false
+            opens = logins = 0
+            console.log('PASS Cancelled pending login closes the original child and permits a fresh login')
+        }
+        if (plugins.runtime && !previousPackage) {
+            const attempt = native ? ['homework', [crypto.randomUUID(), 'resume']] : ['command', ['homework', ['resume']]]
+            const result = await plugins.runtime.call(installed, [id, ...attempt, crypto.randomUUID()])
+            assert.equal(result.ok, false)
+            assert.match(result.error, /学习通页面/)
+            assert.equal(opens, 0)
+            console.log('PASS Background rejected a command without page authorization')
+        }
+        const verifyAlarm = previousPackage || native ? undefined : await observeAlarm()
         await click('#login')
         await waitFor(() => requests.length > 0, 'start sync')
         await wc.executeJavaScript('document.querySelector(".app-rail button[title=仪表盘]").click()')
@@ -250,7 +326,7 @@ async function exercise() {
         await waitFor(() => requests.length === expected.length, 'background sync')
         run = await navigate(true)
         await waitFor(() => run('document.querySelectorAll("#list button").length === 2'), 'return to results')
-        assert.deepEqual(requests, expected)
+        verifyRequests(requests, expected)
         await verifyAlarm?.()
         assert(arrived && !showing)
         assert(interactive.isDestroyed())
@@ -325,28 +401,48 @@ async function exercise() {
             const old = interactive
             const before = store.snapshot(false).installed[0].manifest
             assert.equal(before.version, fromVersion)
+            if (plugins.runtime) {
+                const disabled = once(wc, 'did-finish-load')
+                const stopped = await call('plugins:set-enabled', {id, enabled:false})
+                assert.equal(stopped.ok, true)
+                assert.equal(stopped.data.installed.find(plugin => plugin.manifest.id === id).enabled, false)
+                await disabled
+                assert.equal(plugins.runtime.needsRenderer, false)
+            }
             const reloaded = once(wc, 'did-finish-load')
-            const update = await call('plugins:install-archive', join(root, 'package.zip'))
+            const update = await call('plugins:install-archive', targetArchive)
             assert.equal(update.ok, true)
             const current = update.data.installed.find(plugin => plugin.manifest.id === id)
-            assert.equal(current.manifest.version, manifest.version)
-            const unchanged = fromVersion === '0.5.8'
-            assert.equal(current.enabled, unchanged)
-            for (const field of ['permissions','accessPermissions']) {
-                assert.deepEqual(current.manifest[field], before[field])
-            }
+            assert.equal(current.manifest.version, native ? pkg.api2Version : manifest.version)
+            assert.equal(current.manifest.apiVersion, native ? 2 : 1)
+            usingNative = native
+            const unchanged = priorNodes || fromVersion === '0.5.8'
+            const retainConsent = unchanged && !plugins.runtime
+            assert.equal(current.enabled, retainConsent)
             const extra = 'https://mooc1-api.chaoxing.com'
-            const hosts = unchanged ? before.hostPermissions : [...before.hostPermissions, extra]
-            assert.deepEqual([...current.manifest.hostPermissions].sort(), [...hosts].sort())
-            assert.equal(before.hostPermissions.includes(extra), unchanged)
+            if (native) {
+                assert.equal(current.manifest.main, 'backend.mjs')
+                assert.equal(current.manifest.hostPermissions, undefined)
+            } else if (before.apiVersion === 2) {
+                assert.deepEqual(current.manifest.hostPermissions, manifest.hostPermissions)
+                assert.deepEqual(current.manifest.accessPermissions, manifest.accessPermissions)
+            } else {
+                for (const field of ['permissions','accessPermissions']) {
+                    assert.deepEqual(current.manifest[field], before[field])
+                }
+                const hosts = unchanged ? before.hostPermissions : [...before.hostPermissions, extra]
+                assert.deepEqual([...current.manifest.hostPermissions].sort(), [...hosts].sort())
+            }
+            if (before.apiVersion === 1) assert.equal(before.hostPermissions.includes(extra), unchanged)
             await reloaded
             await waitFor(() => old.isDestroyed(), 'previous session released')
             await waitFor(() => wc.executeJavaScript('!!document.querySelector("button[aria-label=关闭文档]")'), 'updated readme')
             await wc.executeJavaScript('document.querySelector("button[aria-label=关闭文档]").click()')
-            if (!unchanged) {
+            if (!retainConsent) {
                 const enabled = once(wc, 'did-finish-load')
-                const activation = await call('plugins:set-enabled',{id,enabled:true})
-                assert.ok(activation.ok && activation.data.installed.find(plugin => plugin.manifest.id === id).enabled)
+                const activation = await call('plugins:set-enabled',{id,enabled:true,...(plugins.runtime ? {trustFullAccess:true} : {})})
+                assert.equal(activation.ok, true, activation.error)
+                assert.equal(activation.data.installed.find(plugin => plugin.manifest.id === id).enabled, true)
                 await enabled
             }
             run = await navigate()
@@ -361,7 +457,7 @@ async function exercise() {
                 '?courseid=101&clazzid=201&knowledgeid=&jobid=&page=1&pageSize=20&view=json')
             pages.set(jobPages[0],JSON.stringify({data:{list:[{chapterId:402,jobid:'503'}]}}))
             pages.set(jobPages[1],JSON.stringify({data:[]}))
-            const verifyUpdatedAlarm = await observeAlarm()
+            const verifyUpdatedAlarm = native ? undefined : await observeAlarm()
             await click('#login')
             await waitFor(() => run('!document.querySelector("#read").hidden && !document.querySelector("#read").disabled'), 'updated login')
             assert.notEqual(interactive, old)
@@ -370,8 +466,10 @@ async function exercise() {
             assert.deepEqual(win.getChildWindows(), [])
             assert.equal(logins, 2)
             assert.equal(opens, 2)
-            assert.deepEqual(requests.slice(expected.length), [...currentRequests, ...jobPages])
-            await verifyUpdatedAlarm()
+            const cachedCards = new Set([0, 1, 2].map(index => page.cardUrl(401, index)))
+            const updatedRequests = priorNodes ? currentRequests.filter(url => !cachedCards.has(url)) : currentRequests
+            verifyRequests(requests.slice(expected.length), [...updatedRequests, ...jobPages])
+            await verifyUpdatedAlarm?.()
             await click('#tab-video')
             assert(await run('document.querySelector("#learningList").innerText.includes("来自平台任务点记录")'))
             assert(await run('document.querySelector("#learningList").innerText.includes("本节任务点 1 / 2")'))
@@ -394,8 +492,8 @@ async function exercise() {
             await click('#read')
             await waitFor(() => requests.length > previousRequests &&
                 run('!document.querySelector("#read").hidden && !document.querySelector("#read").disabled'), 'remote message retired')
-            const cached = new Set([page.taskStatsUrl, ...[0, 1, 2].map(index => page.cardUrl(401, index))])
-            assert.deepEqual(requests.slice(previousRequests), [...currentRequests.filter(url => !cached.has(url)), ...jobPages])
+            const cached = new Set([page.taskStatsUrl, ...cachedCards])
+            verifyRequests(requests.slice(previousRequests), [...currentRequests.filter(url => !cached.has(url)), ...jobPages])
             assert.equal(requests.filter(url => url === page.taskStatsUrl).length, 2)
             await run('document.querySelector("#inboxStatus").value="read";document.querySelector("#inboxStatus").dispatchEvent(new Event("change"))')
             assert.equal(await run('document.querySelectorAll("#inboxList button").length'), 1)
@@ -406,15 +504,15 @@ async function exercise() {
             assert.equal(opens, 2)
             assert.deepEqual(win.getChildWindows(), [])
             assert.equal(db.getTodos('demo').length, 0)
-            console.log('PASS guest upgrade from ' + before.version + ' to ' + manifest.version +
-                (unchanged ? ', unchanged permissions retain consent' : ', extra host requires consent') +
+            console.log('PASS guest upgrade from ' + before.version + ' to ' + current.manifest.version +
+                (retainConsent ? ', unchanged permissions retain consent' : ', local installation requires consent') +
                 ', prior window closed, batch nodes, quiz labels and exact task fallback')
             console.log('PASS persisted refusal, local read and archived text after remote removal, stable unread count')
             return
         }
         await click('#tab-homework')
         assert.equal(await run('document.querySelector("#inboxContent").textContent'), '')
-        assert.deepEqual(requests, expected)
+        verifyRequests(requests, expected)
         assert.equal(db.getTodos('demo').length, 0)
         console.log('PASS Unread badge, plain text, no message detail call or remote read receipt, no todo writes')
         const signedInSession = loginSession
@@ -462,11 +560,19 @@ async function exercise() {
         await run('document.querySelector("#inboxStatus").value="read";document.querySelector("#inboxStatus").dispatchEvent(new Event("change"))')
         assert.equal(await run('document.querySelectorAll("#inboxList button").length'), 1)
         console.log('PASS Local read survives app reload and remote unread state')
+        await win.loadFile(join(host, 'out/renderer/index.html'))
+        run = await navigate()
+        await waitFor(() => run('document.querySelector("#list button") && document.querySelector("#open").hidden'), 'offline cache')
         await click('#settings')
         await click('#clear')
         await click('#confirm')
         await waitFor(() => run('!document.querySelector("#welcome").hidden'), 'clear cache')
         assert.equal(db.getTodos('demo').length, 1)
+        await click('#login')
+        await waitFor(() => run('!document.querySelector("#read").hidden && !document.querySelector("#read").disabled'), 'login after clear')
+        await click('#tab-inbox')
+        assert.equal(await run('document.querySelector("#inboxBadge").textContent'), '1')
+        assert.equal(await run('document.querySelectorAll("#inboxList button").length'), 1)
         console.log('PASS Real SQLite todo creation, duplicate prevention, local marks, reload and cache clearing')
     } catch (error) {
         console.error(await wc.executeJavaScript('document.body.innerText.slice(0, 300)'))
@@ -474,7 +580,7 @@ async function exercise() {
         throw error
     } finally {
         win.destroy()
-        plugins.dispose()
+        await plugins.dispose()
         db.close()
     }
 }

@@ -55,6 +55,7 @@ export function createInboxView(panel: HTMLElement, actions: Pick<Actions, 'mark
     let changing = new Set<string>()
     let selected = ''
     let current: HTMLButtonElement | undefined
+    let openedIndex = -1
     let noData = ''
     let otherStates = false
 
@@ -63,6 +64,9 @@ export function createInboxView(panel: HTMLElement, actions: Pick<Actions, 'mark
     }
 
     function renderManager() {
+        const focused = document.activeElement instanceof HTMLButtonElement && courseList.contains(document.activeElement)
+            ? document.activeElement.dataset.course : undefined
+        let replacement: HTMLButtonElement | undefined
         const query = managerSearch.value.trim().toLowerCase()
         const fragment = document.createDocumentFragment()
         for (const item of courses.values()) {
@@ -71,6 +75,7 @@ export function createInboxView(panel: HTMLElement, actions: Pick<Actions, 'mark
             const button = document.createElement('button')
             button.dataset.course = item.key
             button.disabled = changing.has(item.key)
+            if (item.key === focused && !button.disabled) replacement = button
             button.textContent = item.muted ? '恢复接收' : '拒收'
             button.setAttribute('aria-label', button.textContent + ' ' + item.name)
             button.onclick = () => void actions.toggleCourse(item.key)
@@ -80,6 +85,7 @@ export function createInboxView(panel: HTMLElement, actions: Pick<Actions, 'mark
         }
         if (!fragment.childElementCount) fragment.append(text('p', query ? '没有符合条件的课程' : '暂无已拒收课程'))
         courseList.replaceChildren(fragment)
+        if (focused) (replacement ?? managerSearch).focus({preventScroll: true})
     }
 
     manage.onclick = () => {
@@ -110,6 +116,7 @@ export function createInboxView(panel: HTMLElement, actions: Pick<Actions, 'mark
         current?.removeAttribute('aria-current')
         current = undefined
         selected = ''
+        openedIndex = -1
         for (const field of ['Kind', 'Read', 'Title', 'Sender', 'CourseName', 'Origin', 'Time', 'Type', 'Content']) el(field).textContent = ''
         delete el('Read').dataset.status
     }
@@ -157,7 +164,7 @@ export function createInboxView(panel: HTMLElement, actions: Pick<Actions, 'mark
         })
         const fragment = document.createDocumentFragment()
         let selectedButton: HTMLButtonElement | undefined
-        for (const item of visible) {
+        for (const [index, item] of visible.entries()) {
             const button = document.createElement('button')
             const state = text('span', readLabel(item))
             state.dataset.status = isInboxRead(item) ? 'read' : 'unread'
@@ -165,6 +172,7 @@ export function createInboxView(panel: HTMLElement, actions: Pick<Actions, 'mark
                 text('time', item.sentAt ? compact.format(new Date(item.sentAt)) : '时间未知'),
                 text('strong', item.title), text('span', courseOf(item)?.name || item.source || kinds[item.kind]), state)
             button.onclick = () => {
+                openedIndex = index
                 display(item, button)
                 back.focus({preventScroll: true})
                 if (!item.localOnly) void actions.markRead(item.id)
@@ -202,9 +210,8 @@ export function createInboxView(panel: HTMLElement, actions: Pick<Actions, 'mark
         search.focus()
     }
     back.onclick = () => {
-        const previous = current
+        const target = current ?? list.querySelectorAll('button')[Math.min(openedIndex, list.childElementCount - 1)] ?? status
         close()
-        const target = previous ?? list.querySelector('button') ?? status
         target.focus()
     }
 

@@ -120,7 +120,7 @@ function fixture(createView) {
         toggleCourse: key => persist(() => update({
             inboxCourses: state.inboxCourses.map(row => row.key === key ? {...row, muted: !row.muted} : row)
         })),
-        syncTodos: item => update({message: item ? 'single:' + item.id : 'batch'}),
+        syncTodos: item => persist(() => update({message: item ? 'single:' + item.id : 'batch'})),
         toggleHandled: item => update({handled: state.handled.length ? [] : [item.courseId + ':1:' + item.id]}),
         open: item => update({message: 'open:' + item.id})
     })
@@ -186,16 +186,19 @@ async function buildAndRun() {
     const {build} = await import('vite')
     const temp = mkdtempDisposableSync(join(tmpdir(), 'fdunav-chaoxing-ui-'))
     try {
-        const main = join(root, 'src', 'main.ts').replaceAll('\\', '/')
+        const native = process.argv.includes('--native')
+        const entry = native ? '/src/native.ts' : '/src/main.ts'
+        const main = join(root, entry).replaceAll('\\', '/')
         await build({
-            root, logLevel: 'error', build: {outDir: join(temp.path, 'dist')},
+            root, mode: native ? 'native' : 'production', logLevel: 'error', build: {outDir: join(temp.path, 'dist')},
             plugins: [{
                 name: 'ui-fixture', enforce: 'pre',
-                resolveId: id => id === '/src/main.ts' ? main : null,
+                resolveId: id => id === entry ? main : null,
                 load: id => id === main ? "import {createView} from './view.ts';(" + fixture + ')(createView)' : null
             }]
         })
-        const electron = require('../../FduNav-Desktop-Chaoxing/node_modules/electron')
+        const {sdk} = await import('../scripts/sdk.mjs')
+        const electron = require('node:module').createRequire(join(process.env.FDUNAV_HOST || sdk, 'package.json'))('electron')
         require('node:child_process').execFileSync(electron, [__filename, temp.path],
             {windowsHide: true, stdio: 'inherit', timeout: 45_000})
     } finally {
@@ -619,8 +622,105 @@ async function checkInbox({click, evaluate, shot, win, nativeTheme}) {
     win.setContentSize(1180, 680)
 }
 
+async function checkNavigation({evaluate, win}) {
+    win.setContentSize(1180, 680)
+    const wide = await evaluate(`
+        const results = {}
+        const tab = name => el('tab-' + name).click()
+        const key = (element, key) => element.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true, cancelable:true}))
+        window.loadSnapshot()
+        const focus = el('list').querySelectorAll('button')[2]
+        focus.focus()
+        window.loadSnapshot()
+        results.homeworkFocus = document.activeElement.textContent === focus.textContent
+        el('single').click()
+        el('list').querySelectorAll('button')[1].click()
+        tab('exam')
+        tab('homework')
+        results.oldReceiptHidden = !el('feedback').checkVisibility()
+        el('list').querySelector('button').click()
+        window.deferNext = true
+        el('single').click()
+        el('list').querySelectorAll('button')[1].click()
+        window.settle(true)
+        results.oldReceiptHidden &&= !el('feedback').checkVisibility()
+        el('sync').click()
+        window.signedIn()
+        results.confirmBlocked = el('question').open && el('confirm').disabled
+        window.endBackground()
+        results.confirmRecovered = !el('confirm').disabled
+        el('dismiss').click()
+        el('settings').click()
+        window.signedIn()
+        results.settingsBlocked = ['save','clear','disconnect'].every(id => el(id).disabled)
+        window.endBackground()
+        el('close').click()
+        el('tab-homework').focus()
+        key(el('tab-homework'), 'ArrowRight')
+        results.tabKeyboard = document.activeElement === el('tab-exam') && el('tab-exam').ariaPressed === 'true'
+        for (const [action, expected] of [['End','inbox'], ['Home','homework'], ['ArrowLeft','inbox']]) {
+            key(document.activeElement, action)
+            results.tabKeyboard &&= document.activeElement === el('tab-' + expected) && document.activeElement.ariaPressed === 'true'
+        }
+        tab('video')
+        window.longList()
+        el('learningMore').click()
+        el('learningMore').click()
+        el('learningScroll').scrollTop = 4000
+        const position = el('learningScroll').scrollTop
+        tab('exam')
+        tab('homework')
+        tab('video')
+        results.loadedRows = el('learningList').querySelectorAll('.learning-row').length
+        results.scrollRestored = position > 0 && el('learningScroll').scrollTop === position
+        el('learningSearch').value = '180'
+        el('learningSearch').dispatchEvent(new Event('input'))
+        results.searchResetsPage = el('learningScroll').scrollTop === 0 && el('learningMore').hidden
+        el('learningSearch').value = ''
+        el('learningSearch').dispatchEvent(new Event('input'))
+        tab('inbox')
+        window.loadSnapshot()
+        el('inboxManage').click()
+        const row = el('inboxCourseList').querySelector('button')
+        row.focus()
+        row.click()
+        results.managerFocus = !!document.activeElement.dataset.course && document.activeElement.dataset.course === row.dataset.course
+        el('inboxManagerClose').click()
+        window.fullInbox()
+        const target = el('inboxList').children[120]
+        const next = el('inboxList').children[121].querySelector('strong').textContent
+        target.focus()
+        target.click()
+        el('inboxBack').click()
+        results.returnToNextNotice = document.activeElement.querySelector('strong')?.textContent === next
+        tab('homework')
+        window.loadSnapshot()
+        return results
+    `)
+    win.setContentSize(390, 720)
+    const narrow = await evaluate(`
+        const escape = () => document.activeElement.dispatchEvent(
+            new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}))
+        el('list').querySelector('button').click()
+        escape()
+        const homeworkBack = el('overview').checkVisibility() && el('list').contains(document.activeElement)
+        el('tab-inbox').click()
+        el('inboxList').querySelector('button').click()
+        escape()
+        const inboxBack = el('inboxOverview').checkVisibility() && el('inboxList').contains(document.activeElement)
+        return {homeworkBack, inboxBack}
+    `)
+    assert.deepEqual({...wide, ...narrow}, {
+        homeworkFocus:true, oldReceiptHidden:true, confirmBlocked:true, confirmRecovered:true, settingsBlocked:true,
+        tabKeyboard:true, loadedRows:180, scrollRestored:true, searchResetsPage:true, managerFocus:true,
+        returnToNextNotice:true, homeworkBack:true, inboxBack:true
+    })
+    console.log('学习通键盘、返回位置、操作回执和弹窗互斥通过')
+}
+
 async function run({app, BrowserWindow, nativeTheme, session}) {
     const dir = process.argv[2]
+    if (process.env.FDUNAV_UI_SOFTWARE === '1') app.disableHardwareAcceleration()
     app.setPath('userData', dir)
     app.setPath('sessionData', dir)
     app.commandLine.appendSwitch('force-device-scale-factor', '1')
@@ -657,7 +757,12 @@ async function run({app, BrowserWindow, nativeTheme, session}) {
             const controls = el('session').getBoundingClientRect()
             return controls.top >= status.bottom && controls.top - status.bottom < 40
         `), 'inline status: ' + name)
-        const image = await win.webContents.capturePage()
+        const image = await win.webContents.capturePage().catch(async error => {
+            if (error.message !== 'UnknownVizError') throw error
+            win.webContents.invalidate()
+            await new Promise(resolve => setTimeout(resolve, 200))
+            return win.webContents.capturePage()
+        })
         assert.ok(!image.isEmpty())
         if (process.env.FDUNAV_SKIP_SCREENSHOTS === '1') return
         mkdirSync(join(root, 'screenshots'), {recursive: true})
@@ -823,6 +928,7 @@ async function run({app, BrowserWindow, nativeTheme, session}) {
         return !el('welcome').hidden && !el('list').childElementCount && !el('title').textContent &&
             !el('learningList').childElementCount && !el('learningCourse').childElementCount && el('views').hidden
     `))
+    await checkNavigation({evaluate, win})
     console.log('学习通界面交互通过，Electron ' + process.versions.electron)
 }
 

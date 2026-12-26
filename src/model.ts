@@ -97,6 +97,7 @@ export interface Homework extends Omit<Course, 'url'> {
     score: string | null
     maxScore?: string | null
     datesUnavailable?: boolean
+    canOpen?: boolean
     url: string | null
 }
 

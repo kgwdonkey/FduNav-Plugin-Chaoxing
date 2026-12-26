@@ -1,4 +1,4 @@
-import type {PluginClient} from '@host/plugin-sdk'
+import type {SchoolClient} from './services.ts'
 import {isFatalRead, ReadInterrupted, type Course, type CoursePage, type Exam, type Homework, type LearningItem} from './model.ts'
 import {
     allCoursesUrl, catalogUrl, courseDocument, currentTermUrl, gradeMaximum, gradeUrl, inboxRoster, mergeDates,
@@ -53,7 +53,7 @@ function responseCategory(response: {headers?: Record<string, string>, body?: un
     return '其他格式'
 }
 
-function sessionReader(net: PluginClient['net'], sessionId: string, signal: AbortSignal,
+function sessionReader(net: SchoolClient['net'], sessionId: string, signal: AbortSignal,
                        pool = createReadPool(signal)) {
     async function fetchPage(url: string) {
         signal.throwIfAborted()
@@ -67,7 +67,9 @@ function sessionReader(net: PluginClient['net'], sessionId: string, signal: Abor
         } catch (error) {
             signal.throwIfAborted()
             if (error instanceof Error && /窗口不存在|窗口已关闭|授权已变更/.test(error.message)) throw new WindowClosed()
-            if (error instanceof Error && error.message === '目标地址超出插件授权范围') throw new UnrecognizedPage(null)
+            if (error instanceof Error && /^(?:目标地址超出插件授权范围|目标地址不在当前会话范围内)$/.test(error.message)) {
+                throw new UnrecognizedPage(null)
+            }
             throw new PageUnavailable('未能访问学习通，请检查网络后重试。')
         } finally {
             signal.removeEventListener('abort', abort)
@@ -147,7 +149,7 @@ function sessionReader(net: PluginClient['net'], sessionId: string, signal: Abor
 
 const inboxRoutes = new Set(inboxPages)
 
-export async function readMessages(net: PluginClient['net'], sessionId: string, signal: AbortSignal,
+export async function readMessages(net: SchoolClient['net'], sessionId: string, signal: AbortSignal,
                                    progress: (text: string) => void, pool?: ReturnType<typeof createReadPool>) {
     const read = sessionReader(net, sessionId, signal, pool)
     progress('正在同步收件箱…')
@@ -175,7 +177,7 @@ interface SyncOptions {
     preview?: (learning: LearningItem[], knowledgeCount: number, lockedCount: number) => void
 }
 
-export async function* readSemester(net: PluginClient['net'], sessionId: string, signal: AbortSignal,
+export async function* readSemester(net: SchoolClient['net'], sessionId: string, signal: AbortSignal,
                                     progress: (text: string) => void, options: SyncOptions = {}): AsyncGenerator<Batch> {
     const workers = new AbortController()
     const active = AbortSignal.any([signal, workers.signal])

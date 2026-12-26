@@ -1,9 +1,9 @@
-import type {PluginClient} from '@host/plugin-sdk'
+import type {SchoolClient} from './services.ts'
 import {digest} from './cache.ts'
 import {createInboxReadStore} from './inbox-read.ts'
 import type {InboxCourse, InboxMessage} from './model.ts'
 
-type LocalClient = Pick<PluginClient, 'storage' | 'secrets'>
+type LocalClient = Pick<SchoolClient, 'storage' | 'secrets'>
 
 function restoreCopy(raw: string | null): InboxMessage | null {
     if (!raw) return null
@@ -29,7 +29,9 @@ export function localInbox(client: LocalClient, scope: string) {
     const muteKey = 'inbox.muted.v1.' + scope
     let muted: Set<string> | undefined
     let loaded = false
-    let archiveFailed = false
+    const restored = new Set<string>()
+    let readFailed = false
+    const failedWrites = new Set<string>()
     const key = async (id: string) => prefix + (await digest(scope + '\0' + id)).slice(0, 32)
     const keys = async () => (await client.secrets.keys()).filter(name => name.startsWith(prefix))
     const courseHash = (course: InboxCourse) => digest(scope + '\0course\0' + course.key)
@@ -63,18 +65,23 @@ export function localInbox(client: LocalClient, scope: string) {
         const merged = await marks.merge(messages)
         if (!scope || !client.secrets) return merged
         if (!loaded) {
+            readFailed = false
             for (const name of await keys().catch(() => {
-                archiveFailed = true
+                readFailed = true
                 return []
             })) {
+                if (restored.has(name)) continue
                 try {
                     const item = restoreCopy(await client.secrets.get(name))
-                    if (item && await key(item.id) === name) copies.set(item.id, item)
+                    if (item && await key(item.id) === name) {
+                        copies.set(item.id, item)
+                        restored.add(name)
+                    } else readFailed = true
                 } catch {
-                    archiveFailed = true
+                    readFailed = true
                 }
             }
-            loaded = true
+            loaded = !readFailed
         }
         const live = new Set(merged.map(item => item.id))
         for (const saved of copies.values()) {
@@ -90,10 +97,13 @@ export function localInbox(client: LocalClient, scope: string) {
         if (previous && (!previous.summary || item.summary || !item.content)) return
         const copy = {...item, read: null, localRead: true, localOnly: true}
         try {
-            await client.secrets.set(await key(item.id), JSON.stringify(copy))
+            const name = await key(item.id)
+            await client.secrets.set(name, JSON.stringify(copy))
+            restored.add(name)
             copies.set(item.id, copy)
+            failedWrites.delete(item.id)
         } catch {
-            archiveFailed = true
+            failedWrites.add(item.id)
         }
     }
 
@@ -101,8 +111,11 @@ export function localInbox(client: LocalClient, scope: string) {
         await marks.clear()
         if (scope && client.secrets) for (const name of await keys()) await client.secrets.delete(name)
         copies.clear()
-        archiveFailed = false
+        restored.clear()
+        loaded = false
+        readFailed = false
+        failedWrites.clear()
     }
 
-    return {merge, mark, clear, preferences, toggle, get archiveFailed() {return archiveFailed}}
+    return {merge, mark, clear, preferences, toggle, get archiveFailed() {return readFailed || failedWrites.size > 0}}
 }

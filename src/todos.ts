@@ -1,4 +1,4 @@
-import type {PluginClient} from '@host/plugin-sdk'
+import type {SchoolClient} from './services.ts'
 import type {TodoInput} from '@host/shared/todos'
 import {itemKey, type Homework} from './model.ts'
 import {canSync} from './classification.ts'
@@ -20,7 +20,7 @@ export function toTodo(item: Homework): TodoInput {
     }
 }
 
-export async function addTodos(client: Pick<PluginClient, 'call'>, items: Homework[], handled: string[],
+export async function addTodos(client: Pick<SchoolClient, 'call'>, items: Homework[], handled: string[],
                                checkAccount: () => Promise<void>) {
     const marks = new Set(handled)
     const eligible = items.filter(item => canSync(item, marks))
@@ -29,14 +29,20 @@ export async function addTodos(client: Pick<PluginClient, 'call'>, items: Homewo
     if (!list.ok) throw new Error('无法读取待办，请检查 FduNav 登录状态。')
     const existing = new Set(list.data.map(todo => todo.notes.split('\n', 1)[0]))
     let added = 0
+    let expired = 0
     for (const item of eligible) {
         const name = marker(item)
         if (existing.has(name)) continue
         await checkAccount()
+        if (!canSync(item, marks)) {
+            expired++
+            continue
+        }
         const saved = await client.call('todos.save', toTodo(item))
         if (!saved.ok) throw new Error('已添加 ' + added + ' 项，后续添加失败。可再次同步，已有待办会跳过。')
         existing.add(name)
         added++
     }
-    return '已添加 ' + added + ' 项待办，跳过已有的 ' + (eligible.length - added) + ' 项。'
+    return '已添加 ' + added + ' 项待办，跳过已有的 ' + (eligible.length - added - expired) + ' 项' +
+        (expired ? '，另有 ' + expired + ' 项在同步期间已逾期' : '') + '。'
 }

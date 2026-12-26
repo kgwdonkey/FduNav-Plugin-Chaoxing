@@ -4,7 +4,7 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "paths": {"@host/*": ["../FduNav-Desktop-Chaoxing/src/*"]},
+    "paths": {"@host/*": ["../FduNav-API-main-a0cf5b9/src/*", "../FduNav-Desktop-Chaoxing/src/*", "../FduNav-Desktop/src/*"]},
     "types": ["vite/client"],
     "strict": true,
     "skipLibCheck": true,

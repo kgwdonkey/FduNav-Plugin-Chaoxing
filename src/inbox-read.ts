@@ -1,12 +1,8 @@
-import type {PluginClient} from '@host/plugin-sdk'
+import type {SchoolClient} from './services.ts'
+import {digest} from './cache.ts'
 import type {InboxMessage} from './model.ts'
 
-type Storage = Pick<PluginClient['storage'], 'get' | 'set' | 'delete'>
-
-async function digest(value: string) {
-    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
-    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
-}
+type Storage = SchoolClient['storage']
 
 export function createInboxReadStore(storage: Storage, accountScope: string) {
     let saved: Set<string> | undefined

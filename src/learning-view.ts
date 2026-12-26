@@ -4,7 +4,7 @@ import {scoreLabel} from './scores.ts'
 export const learningNames = {exam: '考试', video: '视频', quiz: '单元小测'}
 export type LearningTab = keyof typeof learningNames
 type Entry = Exam | LearningItem
-type Filters = {query: string, course: string, status: string}
+type Filters = {query: string, course: string, status: string, displayed: number, top: number}
 
 const examStatus = {active: '进行中', pending: '待考', completed: '已完成', expired: '已过期', unknown: '状态未知'}
 const learningStatus = {completed: '已完成', incomplete: '未完成', unknown: '状态未知'}
@@ -116,9 +116,9 @@ export function createLearningView(panel: HTMLElement) {
     let displayed = 0
     let noData = ''
 
-    function append() {
+    function append(amount = batchSize) {
         const content = document.createDocumentFragment()
-        const end = Math.min(displayed + batchSize, visible.length)
+        const end = Math.min(displayed + amount, visible.length)
         for (; displayed < end; displayed++) {
             const item = visible[displayed]
             const previous = visible[displayed - 1]
@@ -139,7 +139,7 @@ export function createLearningView(panel: HTMLElement) {
         more.textContent = '显示更多（剩余 ' + (visible.length - displayed) + ' 项）'
     }
 
-    function filter() {
+    function filter(limit = batchSize) {
         const query = search.value.trim().toLowerCase()
         const groups = new Map<string, Entry[]>()
         const counts = new Map<string, number>()
@@ -173,11 +173,11 @@ export function createLearningView(panel: HTMLElement) {
         list.replaceChildren()
         displayed = 0
         scroll.scrollTop = 0
-        append()
+        append(Math.max(batchSize, limit))
     }
 
-    search.oninput = course.onchange = status.onchange = filter
-    more.onclick = append
+    search.oninput = course.onchange = status.onchange = () => filter()
+    more.onclick = () => append()
     reset.onclick = () => {
         search.value = course.value = status.value = ''
         filter()
@@ -185,8 +185,11 @@ export function createLearningView(panel: HTMLElement) {
     }
 
     return {
+        remember() {
+            filters.set(active, {query: search.value, course: course.value, status: status.value,
+                displayed, top: scroll.scrollTop})
+        },
         show(tab: LearningTab, items: Entry[], emptyMessage: string) {
-            filters.set(active, {query: search.value, course: course.value, status: status.value})
             active = tab
             rows = items
             noData = emptyMessage
@@ -212,13 +215,16 @@ export function createLearningView(panel: HTMLElement) {
             if (saved && courses.has(saved.course)) course.value = saved.course
             status.value = saved?.status ?? ''
             panel.setAttribute('aria-labelledby', 'tab-' + tab)
-            filter()
+            const restore = saved && course.value === saved.course
+            filter(restore ? saved.displayed : batchSize)
+            if (restore) scroll.scrollTop = saved.top
         },
         clear() {
             filters.clear()
             progressByCourse.clear()
             rows = []
             visible = []
+            displayed = 0
             search.value = ''
             status.value = ''
             course.replaceChildren()
